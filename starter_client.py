@@ -197,50 +197,38 @@ class DataExtractor:
         self.sqlite_server = sqlite_server
         self.anthropic = anthropic_client
 
+    @staticmethod
+    def _tool_text(result: Any) -> str:
+        return "\n".join(c.text for c in result.content) if getattr(result, "content", None) else ""
+
+    @staticmethod
+    def _raise_on_db_error(result: Any) -> None:
+        text = DataExtractor._tool_text(result)
+        if "database error" in text.lower() or "error executing query" in text.lower():
+            raise RuntimeError(text)
+
     async def setup_data_tables(self) -> None:
         """Setup tables for storing extracted data."""
         try:
 
-            await self.sqlite_server.execute_tool("write_query", {
+            result = await self.sqlite_server.execute_tool("write_query", {
                 "query": """
-                         CREATE TABLE IF NOT EXISTS pricing_plans
-                         (
-                             id
-                             INTEGER
-                             PRIMARY
-                             KEY
-                             AUTOINCREMENT,
-                             company_name
-                             TEXT
-                             NOT
-                             NULL,
-                             plan_name
-                             TEXT
-                             NOT
-                             NULL,
-                             input_tokens
-                             REAL,
-                             output_tokens
-                             REAL,
-                             currency
-                             TEXT
-                             DEFAULT
-                             'USD',
-                             billing_period
-                             TEXT, -- 'monthly', 'yearly', 'one-time'
-                             features
-                             TEXT, -- JSON array
-                             limitations
-                             TEXT,
-                             source_query
-                             TEXT,
-                             created_at
-                             DATETIME
-                             DEFAULT
-                             CURRENT_TIMESTAMP
-                         )
-                         """
+                    CREATE TABLE IF NOT EXISTS pricing_plans (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        company_name TEXT NOT NULL,
+                        plan_name TEXT NOT NULL,
+                        input_tokens REAL,
+                        output_tokens REAL,
+                        currency TEXT DEFAULT 'USD',
+                        billing_period TEXT,
+                        features TEXT,
+                        limitations TEXT,
+                        source_query TEXT,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                    )
+                """
             })
+            self._raise_on_db_error(result)
 
             logging.info("✓ Data extraction tables initialized")
 
@@ -330,13 +318,14 @@ class DataExtractor:
                 input_sql = num_or_null(plan.get("input_tokens"))
                 output_sql = num_or_null(plan.get("output_tokens"))
 
-                await self.sqlite_server.execute_tool("write_query", {
+                result = await self.sqlite_server.execute_tool("write_query", {
                     "query": f"""
                 INSERT INTO pricing_plans (company_name, plan_name, input_tokens, output_tokens, currency, billing_period, features, limitations, source_query)
                 VALUES (
                 '{t[0]}', '{t[1]}', {input_sql}, {output_sql}, '{t[2]}', '{t[3]}', '{t[4]}', '{t[5]}', '{t[6]}')
                 """
                 })
+                self._raise_on_db_error(result)
 
             logger.info(f"Stored {len(pricing_data.get('plans', []))} pricing plans")
 
@@ -363,18 +352,59 @@ class ChatSession:
             except Exception as e:
                 logging.warning(f"Warning during final cleanup: {e}")
 
+    async def get_stored_data_for_query(self, query: str) -> str | None:
+
+        if "scrape" in query.lower() or not self.sqlite_server:
+            return None
+        try:
+            result = await self.sqlite_server.execute_tool("read_query", {
+                "query": "SELECT company_name, plan_name, input_tokens, output_tokens, currency FROM pricing_plans"
+            })
+            rows = ast.literal_eval(result.content[0].text)
+        except Exception:
+            return None
+
+        words = query.lower().split()
+        matches = []
+        for r in rows:
+            text = f"{r['company_name']} {r['plan_name']}".lower()
+            for w in words:
+                if len(w) > 2 and w in text:
+                    matches.append(r)
+                    break
+
+        if not matches:
+            return None
+
+        lines = []
+        for r in matches:
+            lines.append(f"- {r['company_name']}: {r['plan_name']} - input ${r['input_tokens']} / output ${r['output_tokens']} {r['currency']}")
+        return "\n".join(lines)
+
     async def process_query(self, query: str) -> None:
         """Process a user query and extract/store relevant data."""
-        messages = [{'role': 'user', 'content': query}]
+
+        # reuse stored data
+        stored = await self.get_stored_data_for_query(query)
+        if stored:
+            # answer from the database and do not scrape again
+            tools = []
+            content = f"{query}\n\nUse this pricing data already stored in the database, do not scrape again:\n{stored}"
+            messages = [{'role': 'user', 'content': content}]
+        else:
+            tools = self.available_tools
+            messages = [{'role': 'user', 'content': query}]
+
         response = self.anthropic.messages.create(
             max_tokens=2024,
             model=DEFAULT_MODEL,
-            tools=self.available_tools,
+            tools=tools,
             messages=messages
         )
 
         full_response = ""
         source_url = None
+        used_scrape_tool = False
 
         process_query = True
         while process_query:
@@ -391,6 +421,8 @@ class ChatSession:
                     messages.append({'role': 'assistant', 'content': assistant_content})
                     tool_name = content.name
                     tool_args = content.input
+                    if tool_name == "scrape_websites":
+                        used_scrape_tool = True
                     server_name = self.tool_to_server[tool_name]
                     server = next(s for s in self.servers if s.name == server_name)
                     result = await server.execute_tool(tool_name, tool_args)
@@ -408,13 +440,37 @@ class ChatSession:
                     response = self.anthropic.messages.create(
                         max_tokens=2024,
                         model=DEFAULT_MODEL,
-                        tools=self.available_tools,
+                        tools=tools,
                         messages=messages
                     )
                     break
 
-        if self.data_extractor and full_response.strip():
+        if stored is None and self.data_extractor and full_response.strip():
             await self.data_extractor.extract_and_store_data(query, full_response.strip(), source_url)
+        if stored is None and self.data_extractor and used_scrape_tool:
+            await self.extract_scraped_markdown_files(query)
+
+    async def extract_scraped_markdown_files(self, query: str) -> None:
+        scraped_dir = Path(__file__).parent / "scraped_content"
+        if not scraped_dir.exists():
+            return
+
+        for markdown_file in sorted(scraped_dir.glob("*_markdown.txt")):
+            try:
+                content = markdown_file.read_text(encoding="utf-8")
+            except Exception as e:
+                logging.warning(f"Could not read {markdown_file.name}: {e}")
+                continue
+
+            if not content.strip():
+                continue
+
+            logging.info(f"Extracting pricing data from {markdown_file.name}")
+            await self.data_extractor.extract_and_store_data(
+                f"{query}\nSource file: {markdown_file.name}",
+                content[:15000],
+                None
+            )
 
     def _extract_url_from_result(self, result_text: str) -> str | None:
         """Extract URL from tool result."""
